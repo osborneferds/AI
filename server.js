@@ -207,11 +207,165 @@ async function sendOriginalFile(id, response) {
   response.end(row.original_file);
 }
 
+
+
+function validId(value, label = 'id') {
+  if (typeof value !== 'string' || !/^[a-zA-Z0-9_-]{1,100}$/.test(value)) throw badRequest('Invalid ' + label);
+  return value;
+}
+
+function timestamp(value, fallback = new Date()) {
+  const date = value == null ? fallback : new Date(value);
+  return Number.isNaN(date.getTime()) ? fallback : date;
+}
+
+async function getAppState(response) {
+  const [settingsResult, assistantsResult, linksResult, conversationsResult, messagesResult, notificationsResult] = await Promise.all([
+    pool.query('SELECT settings FROM app_settings WHERE id = 1'),
+    pool.query('SELECT id, name, icon, color, description, system_prompt, include_all_documents, created_at FROM assistants ORDER BY created_at, id'),
+    pool.query('SELECT assistant_id, document_id FROM assistant_documents ORDER BY assistant_id, document_id'),
+    pool.query('SELECT id, assistant_id, title, created_at, updated_at FROM conversations ORDER BY updated_at DESC, created_at DESC'),
+    pool.query('SELECT id, conversation_id, role, content, citations, created_at FROM messages ORDER BY created_at, id'),
+    pool.query('SELECT id, title, message, type, is_read, created_at FROM notifications ORDER BY created_at DESC')
+  ]);
+  const stored = settingsResult.rows[0]?.settings || {};
+  const links = new Map();
+  for (const row of linksResult.rows) {
+    if (!links.has(row.assistant_id)) links.set(row.assistant_id, []);
+    links.get(row.assistant_id).push(row.document_id);
+  }
+  const messages = new Map();
+  for (const row of messagesResult.rows) {
+    if (!messages.has(row.conversation_id)) messages.set(row.conversation_id, []);
+    messages.get(row.conversation_id).push({
+      id: row.id, role: row.role, content: row.content,
+      citations: row.citations || [], ts: new Date(row.created_at).getTime()
+    });
+  }
+  const hasData = Boolean(settingsResult.rows.length || assistantsResult.rows.length || conversationsResult.rows.length || notificationsResult.rows.length);
+  return sendJson(response, 200, {
+    hasData,
+    assistants: assistantsResult.rows.map(row => ({
+      id: row.id, name: row.name, icon: row.icon, color: row.color,
+      description: row.description, systemPrompt: row.system_prompt,
+      docIds: row.include_all_documents ? 'all' : (links.get(row.id) || []),
+      createdAt: new Date(row.created_at).getTime()
+    })),
+    conversations: conversationsResult.rows.map(row => ({
+      id: row.id, assistantId: row.assistant_id, title: row.title,
+      createdAt: new Date(row.created_at).getTime(),
+      updatedAt: new Date(row.updated_at).getTime(),
+      messages: messages.get(row.id) || []
+    })),
+    notifications: notificationsResult.rows.map(row => ({
+      id: row.id, title: row.title, message: row.message,
+      type: row.type, read: row.is_read, timestamp: new Date(row.created_at).getTime()
+    })),
+    settings: stored.settings || {},
+    currentAssistantId: stored.currentAssistantId || null,
+    folders: Array.isArray(stored.folders) ? stored.folders : ['General', 'HR', 'Finance', 'Legal'],
+    usage: stored.usage || { questionsAsked: 0, documentsProcessed: 0, storageUsedMB: 0 }
+  });
+}
+
+async function saveAppState(request, response) {
+  const body = await readJson(request);
+  if (!body || typeof body !== 'object') throw badRequest('Application state is required');
+  const assistants = Array.isArray(body.assistants) ? body.assistants : [];
+  const conversations = Array.isArray(body.conversations) ? body.conversations : [];
+  const notifications = Array.isArray(body.notifications) ? body.notifications.slice(0, 100) : [];
+  if (assistants.length > 500 || conversations.length > 5000 || notifications.length > 100) throw badRequest('Application state exceeds supported record limits');
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const assistantIds = [];
+    for (const assistant of assistants) {
+      const id = validId(assistant.id, 'assistant id');
+      if (typeof assistant.name !== 'string' || !assistant.name.trim() || assistant.name.length > 160) throw badRequest('Assistant name is required and must be at most 160 characters');
+      const includeAll = assistant.docIds === 'all' || !Array.isArray(assistant.docIds);
+      await client.query(
+        'INSERT INTO assistants (id,name,icon,color,description,system_prompt,include_all_documents,created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (id) DO UPDATE SET name=EXCLUDED.name,icon=EXCLUDED.icon,color=EXCLUDED.color,description=EXCLUDED.description,system_prompt=EXCLUDED.system_prompt,include_all_documents=EXCLUDED.include_all_documents',
+        [id, assistant.name.trim(), String(assistant.icon || '🤖').slice(0, 16),
+          /^#[0-9a-fA-F]{6}$/.test(assistant.color || '') ? assistant.color : '#2563EB',
+          String(assistant.description || '').slice(0, 2000), String(assistant.systemPrompt || '').slice(0, 20000),
+          includeAll, timestamp(assistant.createdAt)]
+      );
+      assistantIds.push(id);
+      await client.query('DELETE FROM assistant_documents WHERE assistant_id = $1', [id]);
+      if (!includeAll && assistant.docIds.length) {
+        const documentIds = [...new Set(assistant.docIds.map(value => validId(value, 'document id')))];
+        await client.query('INSERT INTO assistant_documents (assistant_id,document_id) SELECT $1,id FROM documents WHERE id = ANY($2::text[]) ON CONFLICT DO NOTHING', [id, documentIds]);
+      }
+    }
+    if (assistantIds.length) await client.query('DELETE FROM assistants WHERE NOT (id = ANY($1::text[]))', [assistantIds]);
+    else await client.query('DELETE FROM assistants');
+
+    const conversationIds = [];
+    for (const conversation of conversations) {
+      const id = validId(conversation.id, 'conversation id');
+      const assistantId = conversation.assistantId && assistantIds.includes(conversation.assistantId) ? conversation.assistantId : null;
+      await client.query(
+        'INSERT INTO conversations (id,assistant_id,title,created_at,updated_at) VALUES ($1,$2,$3,$4,$5) ON CONFLICT (id) DO UPDATE SET assistant_id=EXCLUDED.assistant_id,title=EXCLUDED.title,updated_at=EXCLUDED.updated_at',
+        [id, assistantId, String(conversation.title || 'New conversation').slice(0, 500),
+          timestamp(conversation.createdAt), timestamp(conversation.updatedAt || conversation.createdAt)]
+      );
+      conversationIds.push(id);
+      await client.query('DELETE FROM messages WHERE conversation_id = $1', [id]);
+      const entries = Array.isArray(conversation.messages) ? conversation.messages : [];
+      if (entries.length > 20000) throw badRequest('A conversation contains too many messages');
+      for (let index = 0; index < entries.length; index++) {
+        const message = entries[index];
+        const messageId = validId(message.id || (id + '_' + index), 'message id');
+        if (!['user', 'assistant'].includes(message.role)) throw badRequest('Invalid message role');
+        if (typeof message.content !== 'string' || message.content.length > 200000) throw badRequest('Message content is invalid or too long');
+        await client.query(
+          'INSERT INTO messages (id,conversation_id,role,content,citations,created_at) VALUES ($1,$2,$3,$4,$5::jsonb,$6)',
+          [messageId, id, message.role, message.content, JSON.stringify(Array.isArray(message.citations) ? message.citations : []), timestamp(message.ts)]
+        );
+      }
+    }
+    if (conversationIds.length) await client.query('DELETE FROM conversations WHERE NOT (id = ANY($1::text[]))', [conversationIds]);
+    else await client.query('DELETE FROM conversations');
+
+    const notificationIds = [];
+    for (const notification of notifications) {
+      const id = validId(notification.id, 'notification id');
+      if (typeof notification.title !== 'string' || typeof notification.message !== 'string') throw badRequest('Notification title and message are required');
+      const type = ['success', 'info', 'warning', 'error'].includes(notification.type) ? notification.type : 'info';
+      await client.query(
+        'INSERT INTO notifications (id,title,message,type,is_read,created_at) VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (id) DO UPDATE SET title=EXCLUDED.title,message=EXCLUDED.message,type=EXCLUDED.type,is_read=EXCLUDED.is_read',
+        [id, notification.title.slice(0, 200), notification.message.slice(0, 2000), type, Boolean(notification.read), timestamp(notification.timestamp)]
+      );
+      notificationIds.push(id);
+    }
+    if (notificationIds.length) await client.query('DELETE FROM notifications WHERE NOT (id = ANY($1::text[]))', [notificationIds]);
+    else await client.query('DELETE FROM notifications');
+
+    const storedState = {
+      settings: body.settings && typeof body.settings === 'object' ? body.settings : {},
+      currentAssistantId: typeof body.currentAssistantId === 'string' ? body.currentAssistantId : null,
+      folders: Array.isArray(body.folders) ? body.folders.filter(v => typeof v === 'string').slice(0, 200) : ['General'],
+      usage: body.usage && typeof body.usage === 'object' ? body.usage : {}
+    };
+    await client.query('INSERT INTO app_settings (id,settings,updated_at) VALUES (1,$1::jsonb,now()) ON CONFLICT (id) DO UPDATE SET settings=EXCLUDED.settings,updated_at=now()', [JSON.stringify(storedState)]);
+    await client.query('COMMIT');
+    return sendJson(response, 200, { status: 'saved' });
+  } catch (error) {
+    await client.query('ROLLBACK').catch(rollbackError => console.error('Database rollback failed:', rollbackError));
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
 async function handleApi(request, response, url) {
   if (request.method === 'GET' && url.pathname === '/api/health') {
     await pool.query('SELECT 1');
     return sendJson(response, 200, { status: 'ok', database: 'connected' });
   }
+  if (request.method === 'GET' && url.pathname === '/api/state') return getAppState(response);
+  if (request.method === 'PUT' && url.pathname === '/api/state') return saveAppState(request, response);
   if (request.method === 'GET' && url.pathname === '/api/documents') return listDocuments(response);
   if (request.method === 'POST' && url.pathname === '/api/documents') return saveDocument(request, response);
   if (request.method === 'DELETE' && url.pathname === '/api/documents') {
