@@ -400,7 +400,7 @@ async function syncDocumentsWithDatabase() {
     await storeDocument(doc, stored?.blob || null);
   }
   state.documents = [...databaseDocuments, ...localOnlyDocuments];
-  saveState();
+  saveState(false);
 }
 
 function openDocumentDB() {
@@ -530,7 +530,33 @@ function loadState() {
   }
 }
 
-function saveState() {
+let appStateSaveTimer = null;
+let appStateSaveChain = Promise.resolve();
+
+function appStatePayload() {
+  return {
+    assistants: state.assistants,
+    conversations: state.conversations,
+    notifications: state.notifications,
+    settings: state.settings,
+    currentAssistantId: state.currentAssistantId,
+    folders: state.folders,
+    usage: state.usage
+  };
+}
+
+function scheduleAppStateSave() {
+  if (!databaseApiAvailable) return;
+  clearTimeout(appStateSaveTimer);
+  appStateSaveTimer = setTimeout(() => {
+    const payload = appStatePayload();
+    appStateSaveChain = appStateSaveChain
+      .then(() => databaseRequest('/state', { method: 'PUT', body: JSON.stringify(payload) }))
+      .catch(error => console.error('Could not persist application state to PostgreSQL:', error));
+  }, 300);
+}
+
+function saveState(syncDatabase = true) {
   try {
     const persistedState = {
       ...state,
@@ -542,6 +568,7 @@ function saveState() {
         : state.documents
     };
     localStorage.setItem(STORAGE_KEY, JSON.stringify(persistedState));
+    if (syncDatabase) scheduleAppStateSave();
   } catch (e) {
     console.error('Failed to save state:', e);
     showToast('Could not save app settings. Check this browser’s local storage availability.', 'error');
@@ -549,6 +576,7 @@ function saveState() {
 }
 
 // ----- Theme
+
 function applyTheme(theme) {
   document.documentElement.setAttribute('data-theme', theme);
   state.settings.theme = theme;
@@ -2340,7 +2368,24 @@ async function initializeApp() {
       await databaseRequest('/health');
       databaseApiAvailable = true;
       await syncDocumentsWithDatabase();
-      showToast('Connected to local PostgreSQL', 'success');
+      const persistedState = await databaseRequest('/state');
+      if (persistedState.hasData) {
+        state.assistants = Array.isArray(persistedState.assistants) ? persistedState.assistants : [];
+        state.conversations = Array.isArray(persistedState.conversations) ? persistedState.conversations : [];
+        state.notifications = Array.isArray(persistedState.notifications) ? persistedState.notifications : [];
+        state.settings = { ...defaultState.settings, ...(persistedState.settings || {}) };
+        state.currentAssistantId = persistedState.currentAssistantId || state.assistants[0]?.id || defaultState.currentAssistantId;
+        state.folders = Array.isArray(persistedState.folders) ? persistedState.folders : defaultState.folders;
+        state.usage = { ...defaultState.usage, ...(persistedState.usage || {}) };
+        if (!state.assistants.some(a => a.id === state.currentAssistantId)) {
+          state.currentAssistantId = state.assistants[0]?.id || null;
+        }
+        currentConversationId = null;
+        saveState(false);
+      } else {
+        await databaseRequest('/state', { method: 'PUT', body: JSON.stringify(appStatePayload()) });
+      }
+      showToast('Connected to local PostgreSQL — application data is persistent', 'success');
     } catch (error) {
       databaseApiAvailable = false;
       console.error('Local PostgreSQL API is unavailable:', error);
