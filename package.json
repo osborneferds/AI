@@ -1,0 +1,15 @@
+{
+  "name": "documind-ai",
+  "private": true,
+  "scripts": {
+    "start": "node --env-file-if-exists=.env server.js",
+    "build:css": "tailwindcss -i ./src/tailwind.css -o ./dist.css --minify",
+    "dev": "tailwindcss -i ./src/tailwind.css -o ./dist.css --watch"
+  },
+  "devDependencies": {
+    "tailwindcss": "3.4.17"
+  },
+  "dependencies": {
+    "pg": "^8.23.1"
+  }
+}
