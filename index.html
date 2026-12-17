@@ -1934,6 +1934,7 @@ async function sendMessage() {
   const conv = state.conversations.find(c => c.id === currentConversationId);
 
   conv.messages.push({ role: 'user', content: question, ts: Date.now() });
+  conv.updatedAt = Date.now();
   state.usage.questionsAsked++;
   saveState();
 
@@ -1961,6 +1962,7 @@ async function sendMessage() {
     await new Promise(r => setTimeout(r, 600));
     const { answer, citations } = await answerQuestion(question, assistant.id);
     conv.messages.push({ role: 'assistant', content: answer, citations, ts: Date.now() });
+    conv.updatedAt = Date.now();
     saveState();
   } catch (err) {
     console.error(err);
@@ -2398,7 +2400,7 @@ async function initializeApp() {
       showToast(`PostgreSQL is unavailable; using browser storage only. Start the app with "npm start". ${error.message}`, 'warning');
     }
   } else {
-    showToast('PostgreSQL is not connected while the page is opened as a file. Start the app with "npm start".', 'warning');
+    showToast('PostgreSQL is unavailable in this static preview. Run npm start from the project folder to connect your local database.', 'warning');
   }
   navigate('dashboard');
   updateBadges();
