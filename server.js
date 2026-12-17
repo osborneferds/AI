@@ -359,6 +359,24 @@ async function saveAppState(request, response) {
   }
 }
 
+async function clearAppState(response) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query('DELETE FROM assistants');
+    await client.query('DELETE FROM conversations');
+    await client.query('DELETE FROM notifications');
+    await client.query('DELETE FROM app_settings');
+    await client.query('COMMIT');
+    return sendJson(response, 200, { status: 'cleared' });
+  } catch (error) {
+    await client.query('ROLLBACK').catch(rollbackError => console.error('Database rollback failed:', rollbackError));
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
 async function handleApi(request, response, url) {
   if (request.method === 'GET' && url.pathname === '/api/health') {
     await pool.query('SELECT 1');
@@ -366,6 +384,7 @@ async function handleApi(request, response, url) {
   }
   if (request.method === 'GET' && url.pathname === '/api/state') return getAppState(response);
   if (request.method === 'PUT' && url.pathname === '/api/state') return saveAppState(request, response);
+  if (request.method === 'DELETE' && url.pathname === '/api/state') return clearAppState(response);
   if (request.method === 'GET' && url.pathname === '/api/documents') return listDocuments(response);
   if (request.method === 'POST' && url.pathname === '/api/documents') return saveDocument(request, response);
   if (request.method === 'DELETE' && url.pathname === '/api/documents') {
