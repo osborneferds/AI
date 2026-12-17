@@ -2151,7 +2151,10 @@ function renderSettings() {
   document.getElementById('clear-all-data').addEventListener('click', async () => {
     if (!confirm('This will delete ALL documents, assistants, and conversations. Continue?')) return;
     try {
-      if (databaseApiAvailable) await databaseRequest('/documents', { method: 'DELETE' });
+      if (databaseApiAvailable) {
+        await databaseRequest('/documents', { method: 'DELETE' });
+        await databaseRequest('/state', { method: 'DELETE' });
+      }
       await clearDocumentStorage();
     } catch (error) {
       console.error('Could not clear document storage:', error);
@@ -2167,7 +2170,10 @@ function renderSettings() {
   document.getElementById('delete-account').addEventListener('click', async () => {
     if (!confirm('Delete account and all data? This cannot be undone.')) return;
     try {
-      if (databaseApiAvailable) await databaseRequest('/documents', { method: 'DELETE' });
+      if (databaseApiAvailable) {
+        await databaseRequest('/documents', { method: 'DELETE' });
+        await databaseRequest('/state', { method: 'DELETE' });
+      }
       await clearDocumentStorage();
     } catch (error) {
       console.error('Could not clear document storage:', error);
